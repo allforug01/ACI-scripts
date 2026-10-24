@@ -1,0 +1,3 @@
+row,changeId,tenant,vrf,appProfile,vlanId,bdName,epgName,description,physDom,vpcs,firewallMatch,firewallPortMode,hostPortMode,hostPorts,listenerSubnet,firewallGwIp,monPolicy,monApplyTo,attachDomainToAaep,aaepCheck,contractsProvided,contractsConsumed,dryRun
+1,CHG0050001,PROD,PROD_VRF,AP_PROD,2150,BD_VLAN2150,EPG_VLAN2150,L2 segment VLAN 2150 - gateway on firewall,PHYS_DOM_PROD,VPC-FW01;VPC-ESXI01,fw|firewall|asa|ftd|fgt|forti|palo|chkp,trunk,trunk,,10.21.50.2/24,10.21.50.1,MON_PROD,"bd,epg",true,warn,,,true
+2,CHG0050001,PROD,PROD_VRF,AP_PROD,2151,,,,PHYS_DOM_PROD,VPC-FW01;VPC-ESXI01:access,fw|firewall|asa|ftd|fgt|forti|palo|chkp,trunk,trunk,101:eth1/10,,,MON_PROD,"bd,epg",true,warn,,,true
