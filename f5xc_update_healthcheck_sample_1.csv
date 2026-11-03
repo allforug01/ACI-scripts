@@ -1,0 +1,4 @@
+pool_name,namespace,current_health_check,health_check,dry_run
+prod-web-pool,prod,,hc-http-200,
+prod-api-pool,prod,hc-tcp-legacy,shared/hc-https-health,
+billing-pool,payments,,shared/hc-https-health,

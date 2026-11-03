@@ -1,0 +1,812 @@
+{
+  "info": {
+    "name": "F5 XC - Update Origin Pool Health Check (CSV)",
+    "schema": "https://schema.getpostman.com/json/collection/v2.1.0/collection.json",
+    "description": "UPDATE-ONLY: for each CSV row, swaps the health check on an existing origin pool for another existing health check. It never adds an extra health check, removes one without replacing it, or clears a pool. Everything else on the pool is sent back unchanged.\n\nNAMESPACES COME ONLY FROM THE CSV. Every row must name its namespace; there is no default and any defaultNamespace variable in an environment is ignored.\n\nHOW TO RUN\n1. Import and select the 'F5 XC' environment (baseUrl, apiToken, dryRun).\n2. Recommended: run the 'Export (run with namespaces CSV)' folder in the Collection Runner with a CSV that has a 'namespace' column (one namespace per row - the update CSV itself also works). Save the Console output as your update CSV and as a backup.\n3. Collection Runner > folder 'Update Health Check (run with CSV)' > Data = your CSV > Environment = F5 XC > Run. Keep requests 1-4 in order.\n4. Read the summary in the Console. When the dry run looks right, set dryRun=false and run again.\n5. To undo, save 'lastRunRollbackCsv' as a .csv and run it through the same folder.\n\nCSV COLUMNS\npool_name (required) | namespace (REQUIRED) | health_check (required: existing health check; 'name' = same namespace as the pool, or 'ns/name' e.g. shared/hc-http) | current_health_check (optional: the one to replace; required only if the pool has more than one) | dry_run (optional per-row true/false).\n\nNeeds Postman v10.x or later (pm.execution.skipRequest)."
+  },
+  "auth": {
+    "type": "apikey",
+    "apikey": [
+      {
+        "key": "key",
+        "value": "Authorization",
+        "type": "string"
+      },
+      {
+        "key": "value",
+        "value": "APIToken {{apiToken}}",
+        "type": "string"
+      },
+      {
+        "key": "in",
+        "value": "header",
+        "type": "string"
+      }
+    ]
+  },
+  "variable": [
+    {
+      "key": "baseUrl",
+      "value": "https://YOUR-TENANT.console.ves.volterra.io"
+    },
+    {
+      "key": "apiToken",
+      "value": ""
+    },
+    {
+      "key": "dryRun",
+      "value": "true"
+    },
+    {
+      "key": "allowWhenNoHealthcheck",
+      "value": "false"
+    },
+    {
+      "key": "maxRetries",
+      "value": "3"
+    },
+    {
+      "key": "exportPoolFilter",
+      "value": ".*"
+    },
+    {
+      "key": "lastRunResultsCsv",
+      "value": ""
+    },
+    {
+      "key": "lastRunRollbackCsv",
+      "value": ""
+    },
+    {
+      "key": "exportedCsv",
+      "value": ""
+    }
+  ],
+  "item": [
+    {
+      "name": "Update Health Check (run with CSV)",
+      "description": "Run this folder in the Collection Runner with a CSV data file. One row = one origin pool. namespace is required on every row.",
+      "item": [
+        {
+          "name": "1 - Get origin pool & plan swap",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const V = k => pm.collectionVariables.get(k);            // per-run state (internal, prefixed \"_\")",
+                  "const S = (k, v) => pm.collectionVariables.set(k, v);",
+                  "const C = k => pm.variables.get(k);                       // config: environment overrides collection",
+                  "const ROW = pm.info.iteration + 1;",
+                  "const refKey = h => `${h.namespace}/${h.name}`;",
+                  "const fmt = list => (list && list.length) ? list.map(refKey).join('; ') : '(none)';",
+                  "// CSV-friendly ref: bare name when it lives in the pool's namespace, otherwise ns/name",
+                  "const csvRef = (h, ns) => h ? (h.namespace === ns ? h.name : refKey(h)) : '';",
+                  "const parseRef = (s, ns) => {",
+                  "  s = String(s || '').trim();",
+                  "  if (!s) return null;",
+                  "  const i = s.indexOf('/');",
+                  "  return i > -1 ? { namespace: s.slice(0, i).trim() || ns, name: s.slice(i + 1).trim() } : { namespace: ns, name: s };",
+                  "};",
+                  "const NS_RE = /^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$/;",
+                  "const isTransient = code => [429, 500, 502, 503, 504].includes(code);",
+                  "const nextReq = n => (pm.execution && pm.execution.setNextRequest) ? pm.execution.setNextRequest(n) : postman.setNextRequest(n);",
+                  "function record(r) {",
+                  "  let a = [];",
+                  "  try { a = JSON.parse(V('_results') || '[]'); } catch (e) { a = []; }",
+                  "  a.push(Object.assign({ row: ROW }, r));",
+                  "  S('_results', JSON.stringify(a));",
+                  "}",
+                  "",
+                  "(function main() {",
+                  "  // First attempt for this CSV row? (step 1 can be re-run by the retry logic, so only reset once per row)",
+                  "  if (V('_iter') === String(pm.info.iteration)) { if (V('_action') === 'skip') pm.execution.skipRequest(); return; }",
+                  "  S('_iter', String(pm.info.iteration));",
+                  "  if (pm.info.iteration === 0) {",
+                  "    S('_results', '[]'); S('_seenRows', '[]');",
+                  "    if (C('defaultNamespace')) console.warn('Note: a \"defaultNamespace\" variable exists but is IGNORED - namespaces come only from the CSV.');",
+                  "  }",
+                  "  ['_pool', '_ns', '_dry', '_target', '_current', '_action', '_putBody', '_before', '_after',",
+                  "   '_expected', '_oldRef', '_newRef', '_specBefore', '_retries1', '_retries2']",
+                  "    .forEach(k => S(k, ''));",
+                  "",
+                  "  const cell = k => {",
+                  "    const v = pm.iterationData.get(k);",
+                  "    return (v === undefined || v === null) ? '' : String(v).trim();",
+                  "  };",
+                  "",
+                  "  const pool = cell('pool_name');",
+                  "  const ns   = cell('namespace');   // CSV only - never taken from the environment/collection",
+                  "  const dry  = (cell('dry_run') || String(C('dryRun') || 'true')).toLowerCase() !== 'false';",
+                  "  const target  = parseRef(cell('health_check'), ns);",
+                  "  const current = parseRef(cell('current_health_check'), ns);",
+                  "",
+                  "  S('_pool', pool); S('_ns', ns); S('_dry', String(dry));",
+                  "  S('_target', target ? JSON.stringify(target) : '');",
+                  "  S('_current', current ? JSON.stringify(current) : '');",
+                  "",
+                  "  const skip = (status, detail, level) => {",
+                  "    (level === 'warn' ? console.warn : console.error)(`[row ${ROW}] ${ns}/${pool || '(no pool)'}: ${status} - ${detail}`);",
+                  "    record({ pool, namespace: ns, status, detail, new_hc: target && target.namespace ? refKey(target) : (target ? target.name : '') });",
+                  "    S('_action', 'skip');",
+                  "    pm.execution.skipRequest();",
+                  "  };",
+                  "",
+                  "  if (!C('baseUrl') || /YOUR-TENANT/.test(C('baseUrl'))) return skip('INVALID_ROW', 'baseUrl is not set (select the \"F5 XC\" environment)');",
+                  "  if (!C('apiToken')) return skip('INVALID_ROW', 'apiToken is not set (select the \"F5 XC\" environment)');",
+                  "  if (!pool) return skip('INVALID_ROW', 'pool_name is empty');",
+                  "  if (!ns) return skip('INVALID_ROW', 'namespace is empty - every row must name its namespace');",
+                  "  if (!NS_RE.test(ns)) return skip('INVALID_ROW', `namespace \"${ns}\" is not a valid XC namespace name`);",
+                  "  if (target && !NS_RE.test(target.namespace)) return skip('INVALID_ROW', `health_check namespace \"${target.namespace}\" is not valid`);",
+                  "  if (current && !NS_RE.test(current.namespace)) return skip('INVALID_ROW', `current_health_check namespace \"${current.namespace}\" is not valid`);",
+                  "  if (!target || !target.name) return skip('SKIPPED', 'health_check is empty, row left as-is', 'warn');",
+                  "  if (current && current.name && refKey(current) === refKey(target))",
+                  "    return skip('INVALID_ROW', 'current_health_check and health_check are the same');",
+                  "",
+                  "  // Same pool + same current health check twice in one file = almost certainly a mistake.",
+                  "  let seen = [];",
+                  "  try { seen = JSON.parse(V('_seenRows') || '[]'); } catch (e) {}",
+                  "  const key = `${ns}/${pool}|${current ? refKey(current) : ''}`;",
+                  "  if (seen.includes(key)) return skip('DUPLICATE_ROW', 'this pool (and current_health_check) already appeared earlier in the CSV');",
+                  "  seen.push(key); S('_seenRows', JSON.stringify(seen));",
+                  "})();"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const V = k => pm.collectionVariables.get(k);            // per-run state (internal, prefixed \"_\")",
+                  "const S = (k, v) => pm.collectionVariables.set(k, v);",
+                  "const C = k => pm.variables.get(k);                       // config: environment overrides collection",
+                  "const ROW = pm.info.iteration + 1;",
+                  "const refKey = h => `${h.namespace}/${h.name}`;",
+                  "const fmt = list => (list && list.length) ? list.map(refKey).join('; ') : '(none)';",
+                  "// CSV-friendly ref: bare name when it lives in the pool's namespace, otherwise ns/name",
+                  "const csvRef = (h, ns) => h ? (h.namespace === ns ? h.name : refKey(h)) : '';",
+                  "const parseRef = (s, ns) => {",
+                  "  s = String(s || '').trim();",
+                  "  if (!s) return null;",
+                  "  const i = s.indexOf('/');",
+                  "  return i > -1 ? { namespace: s.slice(0, i).trim() || ns, name: s.slice(i + 1).trim() } : { namespace: ns, name: s };",
+                  "};",
+                  "const NS_RE = /^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$/;",
+                  "const isTransient = code => [429, 500, 502, 503, 504].includes(code);",
+                  "const nextReq = n => (pm.execution && pm.execution.setNextRequest) ? pm.execution.setNextRequest(n) : postman.setNextRequest(n);",
+                  "function record(r) {",
+                  "  let a = [];",
+                  "  try { a = JSON.parse(V('_results') || '[]'); } catch (e) { a = []; }",
+                  "  a.push(Object.assign({ row: ROW }, r));",
+                  "  S('_results', JSON.stringify(a));",
+                  "}",
+                  "",
+                  "(function main() {",
+                  "  if (V('_action') === 'skip') return;",
+                  "",
+                  "  const pool = V('_pool'), ns = V('_ns'), dry = V('_dry') === 'true';",
+                  "  const target = JSON.parse(V('_target'));",
+                  "  const current = V('_current') ? JSON.parse(V('_current')) : null;",
+                  "  const allowEmpty = String(C('allowWhenNoHealthcheck') || 'false').toLowerCase() === 'true';",
+                  "  const label = `[row ${ROW}] ${ns}/${pool}`;",
+                  "  const base = String(C('baseUrl')).replace(/\\/+$/, '');",
+                  "  const code = pm.response.code;",
+                  "",
+                  "  const stop = (status, detail, extra, ok) => {",
+                  "    (ok ? console.log : console.error)(`${label}: ${status} - ${detail}`);",
+                  "    record(Object.assign({ pool, namespace: ns, status, detail, new_hc: refKey(target) }, extra || {}));",
+                  "    S('_action', 'skip');",
+                  "    pm.test(`${label} - ${status}`, () => { if (!ok) throw new Error(detail); });",
+                  "  };",
+                  "",
+                  "  // transient error -> retry this request",
+                  "  const maxRetries = parseInt(C('maxRetries') || '3', 10);",
+                  "  const r1 = parseInt(V('_retries1') || '0', 10);",
+                  "  if (isTransient(code) && r1 < maxRetries) {",
+                  "    S('_retries1', String(r1 + 1));",
+                  "    console.warn(`${label}: GET HTTP ${code}, retry ${r1 + 1}/${maxRetries}`);",
+                  "    setTimeout(() => {}, 2000 * (r1 + 1));",
+                  "    return nextReq(pm.info.requestName);",
+                  "  }",
+                  "  if (code === 404) return stop('POOL_NOT_FOUND', `origin pool \"${pool}\" does not exist in namespace \"${ns}\"`);",
+                  "  if (code === 401 || code === 403) return stop('GET_FAILED', `HTTP ${code}: token invalid or no access to namespace \"${ns}\"`);",
+                  "  if (code !== 200) return stop('GET_FAILED', `HTTP ${code}: ${pm.response.text().slice(0, 300)}`);",
+                  "",
+                  "  const obj  = pm.response.json();",
+                  "  const form = obj.replace_form || { metadata: obj.metadata, spec: obj.spec };",
+                  "  if (!form || !form.spec) return stop('GET_FAILED', 'response has no replace_form/spec');",
+                  "",
+                  "  const raw  = Array.isArray(form.spec.healthcheck) ? form.spec.healthcheck : [];",
+                  "  const list = raw.map(h => ({ namespace: h.namespace || ns, name: h.name }));",
+                  "  const before = fmt(list);",
+                  "  const has = ref => list.findIndex(h => refKey(h) === refKey(ref));",
+                  "  const tIdx = has(target);",
+                  "",
+                  "  // ---- decide which existing health check gets swapped --------------------------------",
+                  "  let idx = -1;",
+                  "  if (!list.length) {",
+                  "    if (!allowEmpty) return stop('NO_CURRENT_HC',",
+                  "      'pool has no health check attached; nothing to update (set allowWhenNoHealthcheck=true to attach one anyway)', { before });",
+                  "  } else if (current) {",
+                  "    idx = has(current);",
+                  "    if (idx < 0) {",
+                  "      if (tIdx > -1) return stop('UNCHANGED', `already uses ${refKey(target)} (current_health_check not present - likely updated by an earlier run)`, { before, after: before }, true);",
+                  "      return stop('CURRENT_HC_MISMATCH', `pool does not use ${refKey(current)}; it has [${before}]. CSV may be stale.`, { before });",
+                  "    }",
+                  "  } else {",
+                  "    if (tIdx > -1) return stop('UNCHANGED', `already uses ${refKey(target)}`, { before, after: before }, true);",
+                  "    if (list.length > 1) return stop('AMBIGUOUS_CURRENT_HC',",
+                  "      `pool has ${list.length} health checks [${before}]; fill current_health_check to say which one to replace`, { before });",
+                  "    idx = 0;",
+                  "  }",
+                  "  if (tIdx > -1 && tIdx !== idx) return stop('CONFLICT',",
+                  "    `${refKey(target)} is already attached alongside ${refKey(list[idx])}; swapping would duplicate it`, { before });",
+                  "",
+                  "  const oldRef = idx > -1 ? list[idx] : null;",
+                  "  const newList = list.slice();",
+                  "  if (idx > -1) newList[idx] = { namespace: target.namespace, name: target.name };",
+                  "  else newList.push({ namespace: target.namespace, name: target.name });",
+                  "  const after = fmt(newList);",
+                  "",
+                  "  // ---- confirm the new health check really exists ---------------------------------------",
+                  "  pm.sendRequest({",
+                  "    url: `${base}/api/config/namespaces/${encodeURIComponent(target.namespace)}/healthchecks/${encodeURIComponent(target.name)}`,",
+                  "    method: 'GET',",
+                  "    header: { Authorization: `APIToken ${C('apiToken')}` }",
+                  "  }, (err, res) => {",
+                  "    if (err) return stop('HC_CHECK_FAILED', `could not look up ${refKey(target)}: ${err.message}`, { before, after });",
+                  "    if (res.code === 404) return stop('HC_NOT_FOUND', `health check ${refKey(target)} does not exist`, { before, after });",
+                  "    if (res.code !== 200) return stop('HC_CHECK_FAILED', `lookup of ${refKey(target)} returned HTTP ${res.code}`, { before, after });",
+                  "",
+                  "    const extra = { before, after, old_hc: oldRef ? refKey(oldRef) : '' };",
+                  "    S('_oldRef', oldRef ? JSON.stringify(oldRef) : '');",
+                  "    S('_newRef', JSON.stringify(target));",
+                  "",
+                  "    if (dry) {",
+                  "      console.log(`${label}: [DRY RUN] ${before}  ->  ${after}`);",
+                  "      record(Object.assign({ pool, namespace: ns, status: 'DRY_RUN', new_hc: refKey(target) }, extra));",
+                  "      S('_action', 'skip');",
+                  "      pm.test(`${label} - dry run OK (${before} -> ${after})`, () => true);",
+                  "      return;",
+                  "    }",
+                  "",
+                  "    // Change ONLY the one healthcheck entry; every other field of the pool is sent back untouched.",
+                  "    const spec = form.spec;",
+                  "    S('_specBefore', JSON.stringify(Object.assign({}, spec, { healthcheck: undefined })));",
+                  "    if (idx > -1) spec.healthcheck = raw.map((h, i) => i === idx ? { namespace: target.namespace, name: target.name } : h);",
+                  "    else spec.healthcheck = [{ namespace: target.namespace, name: target.name }];",
+                  "",
+                  "    S('_putBody', JSON.stringify({ metadata: Object.assign({}, form.metadata, { name: pool, namespace: ns }), spec }));",
+                  "    S('_before', before); S('_after', after);",
+                  "    S('_expected', JSON.stringify(newList.map(refKey)));",
+                  "    S('_action', 'update');",
+                  "    console.log(`${label}: updating ${before}  ->  ${after}`);",
+                  "  });",
+                  "})();"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "url": "{{baseUrl}}/api/config/namespaces/{{_ns}}/origin_pools/{{_pool}}?response_format=GET_RSPN_FORMAT_FOR_REPLACE"
+          }
+        },
+        {
+          "name": "2 - Update origin pool",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const V = k => pm.collectionVariables.get(k);            // per-run state (internal, prefixed \"_\")",
+                  "const S = (k, v) => pm.collectionVariables.set(k, v);",
+                  "const C = k => pm.variables.get(k);                       // config: environment overrides collection",
+                  "const ROW = pm.info.iteration + 1;",
+                  "const refKey = h => `${h.namespace}/${h.name}`;",
+                  "const fmt = list => (list && list.length) ? list.map(refKey).join('; ') : '(none)';",
+                  "// CSV-friendly ref: bare name when it lives in the pool's namespace, otherwise ns/name",
+                  "const csvRef = (h, ns) => h ? (h.namespace === ns ? h.name : refKey(h)) : '';",
+                  "const parseRef = (s, ns) => {",
+                  "  s = String(s || '').trim();",
+                  "  if (!s) return null;",
+                  "  const i = s.indexOf('/');",
+                  "  return i > -1 ? { namespace: s.slice(0, i).trim() || ns, name: s.slice(i + 1).trim() } : { namespace: ns, name: s };",
+                  "};",
+                  "const NS_RE = /^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$/;",
+                  "const isTransient = code => [429, 500, 502, 503, 504].includes(code);",
+                  "const nextReq = n => (pm.execution && pm.execution.setNextRequest) ? pm.execution.setNextRequest(n) : postman.setNextRequest(n);",
+                  "function record(r) {",
+                  "  let a = [];",
+                  "  try { a = JSON.parse(V('_results') || '[]'); } catch (e) { a = []; }",
+                  "  a.push(Object.assign({ row: ROW }, r));",
+                  "  S('_results', JSON.stringify(a));",
+                  "}",
+                  "",
+                  "(function main() {",
+                  "  if (V('_action') !== 'update') return pm.execution.skipRequest();",
+                  "  // Body set directly (not via {{ }}) so nothing inside the pool spec gets variable-substituted.",
+                  "  pm.request.body.update({ mode: 'raw', raw: V('_putBody'), options: { raw: { language: 'json' } } });",
+                  "})();"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const V = k => pm.collectionVariables.get(k);            // per-run state (internal, prefixed \"_\")",
+                  "const S = (k, v) => pm.collectionVariables.set(k, v);",
+                  "const C = k => pm.variables.get(k);                       // config: environment overrides collection",
+                  "const ROW = pm.info.iteration + 1;",
+                  "const refKey = h => `${h.namespace}/${h.name}`;",
+                  "const fmt = list => (list && list.length) ? list.map(refKey).join('; ') : '(none)';",
+                  "// CSV-friendly ref: bare name when it lives in the pool's namespace, otherwise ns/name",
+                  "const csvRef = (h, ns) => h ? (h.namespace === ns ? h.name : refKey(h)) : '';",
+                  "const parseRef = (s, ns) => {",
+                  "  s = String(s || '').trim();",
+                  "  if (!s) return null;",
+                  "  const i = s.indexOf('/');",
+                  "  return i > -1 ? { namespace: s.slice(0, i).trim() || ns, name: s.slice(i + 1).trim() } : { namespace: ns, name: s };",
+                  "};",
+                  "const NS_RE = /^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$/;",
+                  "const isTransient = code => [429, 500, 502, 503, 504].includes(code);",
+                  "const nextReq = n => (pm.execution && pm.execution.setNextRequest) ? pm.execution.setNextRequest(n) : postman.setNextRequest(n);",
+                  "function record(r) {",
+                  "  let a = [];",
+                  "  try { a = JSON.parse(V('_results') || '[]'); } catch (e) { a = []; }",
+                  "  a.push(Object.assign({ row: ROW }, r));",
+                  "  S('_results', JSON.stringify(a));",
+                  "}",
+                  "",
+                  "(function main() {",
+                  "  const pool = V('_pool'), ns = V('_ns');",
+                  "  const label = `[row ${ROW}] ${ns}/${pool}`;",
+                  "  const code = pm.response.code;",
+                  "  const maxRetries = parseInt(C('maxRetries') || '3', 10);",
+                  "  const r2 = parseInt(V('_retries2') || '0', 10);",
+                  "",
+                  "  if (isTransient(code) && r2 < maxRetries) {",
+                  "    S('_retries2', String(r2 + 1));",
+                  "    console.warn(`${label}: PUT HTTP ${code}, retry ${r2 + 1}/${maxRetries}`);",
+                  "    setTimeout(() => {}, 2000 * (r2 + 1));",
+                  "    return nextReq(pm.info.requestName);",
+                  "  }",
+                  "  if (code === 200) { pm.test(`${label} - PUT OK`, () => true); return; }",
+                  "",
+                  "  const detail = `PUT HTTP ${code}: ${pm.response.text().slice(0, 400)}`;",
+                  "  console.error(`${label}: ${detail}`);",
+                  "  const o = V('_oldRef') ? JSON.parse(V('_oldRef')) : null;",
+                  "  record({ pool, namespace: ns, status: 'UPDATE_FAILED', before: V('_before'), after: V('_after'),",
+                  "           old_hc: o ? refKey(o) : '', new_hc: refKey(JSON.parse(V('_newRef'))), detail });",
+                  "  S('_action', 'skip');",
+                  "  pm.test(`${label} - UPDATE_FAILED`, () => { throw new Error(detail); });",
+                  "})();"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "PUT",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            },
+            "url": "{{baseUrl}}/api/config/namespaces/{{_ns}}/origin_pools/{{_pool}}"
+          }
+        },
+        {
+          "name": "3 - Verify origin pool",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const V = k => pm.collectionVariables.get(k);            // per-run state (internal, prefixed \"_\")",
+                  "const S = (k, v) => pm.collectionVariables.set(k, v);",
+                  "const C = k => pm.variables.get(k);                       // config: environment overrides collection",
+                  "const ROW = pm.info.iteration + 1;",
+                  "const refKey = h => `${h.namespace}/${h.name}`;",
+                  "const fmt = list => (list && list.length) ? list.map(refKey).join('; ') : '(none)';",
+                  "// CSV-friendly ref: bare name when it lives in the pool's namespace, otherwise ns/name",
+                  "const csvRef = (h, ns) => h ? (h.namespace === ns ? h.name : refKey(h)) : '';",
+                  "const parseRef = (s, ns) => {",
+                  "  s = String(s || '').trim();",
+                  "  if (!s) return null;",
+                  "  const i = s.indexOf('/');",
+                  "  return i > -1 ? { namespace: s.slice(0, i).trim() || ns, name: s.slice(i + 1).trim() } : { namespace: ns, name: s };",
+                  "};",
+                  "const NS_RE = /^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$/;",
+                  "const isTransient = code => [429, 500, 502, 503, 504].includes(code);",
+                  "const nextReq = n => (pm.execution && pm.execution.setNextRequest) ? pm.execution.setNextRequest(n) : postman.setNextRequest(n);",
+                  "function record(r) {",
+                  "  let a = [];",
+                  "  try { a = JSON.parse(V('_results') || '[]'); } catch (e) { a = []; }",
+                  "  a.push(Object.assign({ row: ROW }, r));",
+                  "  S('_results', JSON.stringify(a));",
+                  "}",
+                  "",
+                  "if (V('_action') !== 'update') pm.execution.skipRequest();"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const V = k => pm.collectionVariables.get(k);            // per-run state (internal, prefixed \"_\")",
+                  "const S = (k, v) => pm.collectionVariables.set(k, v);",
+                  "const C = k => pm.variables.get(k);                       // config: environment overrides collection",
+                  "const ROW = pm.info.iteration + 1;",
+                  "const refKey = h => `${h.namespace}/${h.name}`;",
+                  "const fmt = list => (list && list.length) ? list.map(refKey).join('; ') : '(none)';",
+                  "// CSV-friendly ref: bare name when it lives in the pool's namespace, otherwise ns/name",
+                  "const csvRef = (h, ns) => h ? (h.namespace === ns ? h.name : refKey(h)) : '';",
+                  "const parseRef = (s, ns) => {",
+                  "  s = String(s || '').trim();",
+                  "  if (!s) return null;",
+                  "  const i = s.indexOf('/');",
+                  "  return i > -1 ? { namespace: s.slice(0, i).trim() || ns, name: s.slice(i + 1).trim() } : { namespace: ns, name: s };",
+                  "};",
+                  "const NS_RE = /^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$/;",
+                  "const isTransient = code => [429, 500, 502, 503, 504].includes(code);",
+                  "const nextReq = n => (pm.execution && pm.execution.setNextRequest) ? pm.execution.setNextRequest(n) : postman.setNextRequest(n);",
+                  "function record(r) {",
+                  "  let a = [];",
+                  "  try { a = JSON.parse(V('_results') || '[]'); } catch (e) { a = []; }",
+                  "  a.push(Object.assign({ row: ROW }, r));",
+                  "  S('_results', JSON.stringify(a));",
+                  "}",
+                  "",
+                  "(function main() {",
+                  "  const pool = V('_pool'), ns = V('_ns');",
+                  "  const label = `[row ${ROW}] ${ns}/${pool}`;",
+                  "  const before = V('_before'), after = V('_after');",
+                  "  const o = V('_oldRef') ? JSON.parse(V('_oldRef')) : null;",
+                  "  const base = { pool, namespace: ns, before, after, old_hc: o ? refKey(o) : '', new_hc: refKey(JSON.parse(V('_newRef'))) };",
+                  "",
+                  "  if (pm.response.code !== 200) {",
+                  "    const detail = `update was sent, but the verify GET returned HTTP ${pm.response.code}; check this pool manually`;",
+                  "    record(Object.assign(base, { status: 'VERIFY_FAILED', detail }));",
+                  "    pm.test(`${label} - VERIFY_FAILED`, () => { throw new Error(detail); });",
+                  "    return;",
+                  "  }",
+                  "  const obj = pm.response.json();",
+                  "  const spec = (obj.replace_form && obj.replace_form.spec) || obj.spec || {};",
+                  "  const actual = (spec.healthcheck || []).map(h => refKey({ namespace: h.namespace || ns, name: h.name }));",
+                  "  const expected = JSON.parse(V('_expected') || '[]');",
+                  "",
+                  "  // Confirm nothing other than healthcheck changed (warning only: XC may normalise defaults).",
+                  "  const canon = x => JSON.stringify(x, (k, v) => (v && typeof v === 'object' && !Array.isArray(v))",
+                  "    ? Object.keys(v).sort().reduce((m, kk) => (m[kk] = v[kk], m), {}) : v);",
+                  "  const restBefore = canon(JSON.parse(V('_specBefore') || '{}'));",
+                  "  const restAfter  = canon(Object.assign({}, spec, { healthcheck: undefined }));",
+                  "  const sideNote = restBefore === restAfter ? '' : 'note: other spec fields differ after update (possibly XC defaults) - review';",
+                  "  if (sideNote) console.warn(`${label}: ${sideNote}`);",
+                  "",
+                  "  if (JSON.stringify(actual) === JSON.stringify(expected)) {",
+                  "    console.log(`${label}: ✔ updated ${before}  ->  ${after}`);",
+                  "    record(Object.assign(base, { status: 'UPDATED', detail: sideNote }));",
+                  "    pm.test(`${label} - updated & verified`, () => true);",
+                  "  } else {",
+                  "    const detail = `expected [${expected.join('; ')}] but found [${actual.join('; ')}]`;",
+                  "    console.error(`${label}: ${detail}`);",
+                  "    record(Object.assign(base, { status: 'VERIFY_MISMATCH', detail }));",
+                  "    pm.test(`${label} - VERIFY_MISMATCH`, () => { throw new Error(detail); });",
+                  "  }",
+                  "})();"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "url": "{{baseUrl}}/api/config/namespaces/{{_ns}}/origin_pools/{{_pool}}?response_format=GET_RSPN_FORMAT_FOR_REPLACE"
+          }
+        },
+        {
+          "name": "4 - Run summary (no HTTP call)",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const V = k => pm.collectionVariables.get(k);            // per-run state (internal, prefixed \"_\")",
+                  "const S = (k, v) => pm.collectionVariables.set(k, v);",
+                  "const C = k => pm.variables.get(k);                       // config: environment overrides collection",
+                  "const ROW = pm.info.iteration + 1;",
+                  "const refKey = h => `${h.namespace}/${h.name}`;",
+                  "const fmt = list => (list && list.length) ? list.map(refKey).join('; ') : '(none)';",
+                  "// CSV-friendly ref: bare name when it lives in the pool's namespace, otherwise ns/name",
+                  "const csvRef = (h, ns) => h ? (h.namespace === ns ? h.name : refKey(h)) : '';",
+                  "const parseRef = (s, ns) => {",
+                  "  s = String(s || '').trim();",
+                  "  if (!s) return null;",
+                  "  const i = s.indexOf('/');",
+                  "  return i > -1 ? { namespace: s.slice(0, i).trim() || ns, name: s.slice(i + 1).trim() } : { namespace: ns, name: s };",
+                  "};",
+                  "const NS_RE = /^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$/;",
+                  "const isTransient = code => [429, 500, 502, 503, 504].includes(code);",
+                  "const nextReq = n => (pm.execution && pm.execution.setNextRequest) ? pm.execution.setNextRequest(n) : postman.setNextRequest(n);",
+                  "function record(r) {",
+                  "  let a = [];",
+                  "  try { a = JSON.parse(V('_results') || '[]'); } catch (e) { a = []; }",
+                  "  a.push(Object.assign({ row: ROW }, r));",
+                  "  S('_results', JSON.stringify(a));",
+                  "}",
+                  "",
+                  "(function main() {",
+                  "  if (pm.info.iteration === pm.info.iterationCount - 1) {",
+                  "    let rows = [];",
+                  "    try { rows = JSON.parse(V('_results') || '[]'); } catch (e) {}",
+                  "    const counts = rows.reduce((m, r) => (m[r.status] = (m[r.status] || 0) + 1, m), {});",
+                  "    const esc = v => {",
+                  "      const s = v === undefined || v === null ? '' : String(v);",
+                  "      return /[\",\\n]/.test(s) ? `\"${s.replace(/\"/g, '\"\"')}\"` : s;",
+                  "    };",
+                  "    const cols = ['row', 'pool', 'namespace', 'status', 'old_hc', 'new_hc', 'before', 'after', 'detail'];",
+                  "    const csv = [cols.join(',')].concat(rows.map(r => cols.map(c => esc(r[c])).join(','))).join('\\n');",
+                  "",
+                  "    // Rollback file: same input format, swapping new back to old, for every pool actually changed.",
+                  "    const toRef = (s, ns) => { const r = parseRef(s, ns); return r ? csvRef(r, ns) : ''; };",
+                  "    const rb = ['pool_name,namespace,current_health_check,health_check,dry_run']",
+                  "      .concat(rows.filter(r => r.status === 'UPDATED' && r.old_hc)",
+                  "        .map(r => [r.pool, r.namespace, toRef(r.new_hc, r.namespace), toRef(r.old_hc, r.namespace), ''].map(esc).join(',')))",
+                  "      .join('\\n');",
+                  "",
+                  "    S('lastRunResultsCsv', csv);",
+                  "    S('lastRunRollbackCsv', rb);",
+                  "    const failed = rows.filter(r => !['UPDATED', 'DRY_RUN', 'UNCHANGED', 'SKIPPED'].includes(r.status)).length;",
+                  "    console.log('============== HEALTH CHECK UPDATE - RUN SUMMARY ==============');",
+                  "    console.log(`Rows: ${rows.length} | ` + Object.keys(counts).map(k => `${k}: ${counts[k]}`).join(' | ') + ` | needs attention: ${failed}`);",
+                  "    console.log('Results CSV (saved in \"lastRunResultsCsv\"):\\n' + csv);",
+                  "    console.log('Rollback CSV (saved in \"lastRunRollbackCsv\") - run it through this same folder to undo:\\n' + rb);",
+                  "    console.log('===============================================================');",
+                  "  }",
+                  "  pm.execution.skipRequest();",
+                  "})();"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "url": "{{baseUrl}}"
+          }
+        }
+      ]
+    },
+    {
+      "name": "Export (run with namespaces CSV)",
+      "description": "Run in the Collection Runner with any CSV that has a 'namespace' column. Exports every origin pool and its current health check(s) for those namespaces only, plus the health checks available in each.",
+      "item": [
+        {
+          "name": "Export pools in CSV namespace",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const V = k => pm.collectionVariables.get(k);            // per-run state (internal, prefixed \"_\")",
+                  "const S = (k, v) => pm.collectionVariables.set(k, v);",
+                  "const C = k => pm.variables.get(k);                       // config: environment overrides collection",
+                  "const ROW = pm.info.iteration + 1;",
+                  "const refKey = h => `${h.namespace}/${h.name}`;",
+                  "const fmt = list => (list && list.length) ? list.map(refKey).join('; ') : '(none)';",
+                  "// CSV-friendly ref: bare name when it lives in the pool's namespace, otherwise ns/name",
+                  "const csvRef = (h, ns) => h ? (h.namespace === ns ? h.name : refKey(h)) : '';",
+                  "const parseRef = (s, ns) => {",
+                  "  s = String(s || '').trim();",
+                  "  if (!s) return null;",
+                  "  const i = s.indexOf('/');",
+                  "  return i > -1 ? { namespace: s.slice(0, i).trim() || ns, name: s.slice(i + 1).trim() } : { namespace: ns, name: s };",
+                  "};",
+                  "const NS_RE = /^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$/;",
+                  "const isTransient = code => [429, 500, 502, 503, 504].includes(code);",
+                  "const nextReq = n => (pm.execution && pm.execution.setNextRequest) ? pm.execution.setNextRequest(n) : postman.setNextRequest(n);",
+                  "function record(r) {",
+                  "  let a = [];",
+                  "  try { a = JSON.parse(V('_results') || '[]'); } catch (e) { a = []; }",
+                  "  a.push(Object.assign({ row: ROW }, r));",
+                  "  S('_results', JSON.stringify(a));",
+                  "}",
+                  "",
+                  "(function main() {",
+                  "  if (pm.info.iteration === 0) { S('_exLines', '[]'); S('_exHcs', '{}'); S('_exSeen', '[]'); }",
+                  "  const v = pm.iterationData.get('namespace');",
+                  "  const ns = (v === undefined || v === null) ? '' : String(v).trim();",
+                  "  let seen = [];",
+                  "  try { seen = JSON.parse(V('_exSeen') || '[]'); } catch (e) {}",
+                  "  S('_exNs', '');",
+                  "  if (!C('baseUrl') || /YOUR-TENANT/.test(C('baseUrl')) || !C('apiToken')) {",
+                  "    console.error('baseUrl / apiToken not set - select the \"F5 XC\" environment'); return pm.execution.skipRequest();",
+                  "  }",
+                  "  if (!ns) { console.warn(`[row ${ROW}] namespace is empty - skipped`); return pm.execution.skipRequest(); }",
+                  "  if (!NS_RE.test(ns)) { console.error(`[row ${ROW}] \"${ns}\" is not a valid namespace name - skipped`); return pm.execution.skipRequest(); }",
+                  "  if (seen.includes(ns)) return pm.execution.skipRequest();          // each namespace exported once",
+                  "  seen.push(ns); S('_exSeen', JSON.stringify(seen)); S('_exNs', ns);",
+                  "})();"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const V = k => pm.collectionVariables.get(k);            // per-run state (internal, prefixed \"_\")",
+                  "const S = (k, v) => pm.collectionVariables.set(k, v);",
+                  "const C = k => pm.variables.get(k);                       // config: environment overrides collection",
+                  "const ROW = pm.info.iteration + 1;",
+                  "const refKey = h => `${h.namespace}/${h.name}`;",
+                  "const fmt = list => (list && list.length) ? list.map(refKey).join('; ') : '(none)';",
+                  "// CSV-friendly ref: bare name when it lives in the pool's namespace, otherwise ns/name",
+                  "const csvRef = (h, ns) => h ? (h.namespace === ns ? h.name : refKey(h)) : '';",
+                  "const parseRef = (s, ns) => {",
+                  "  s = String(s || '').trim();",
+                  "  if (!s) return null;",
+                  "  const i = s.indexOf('/');",
+                  "  return i > -1 ? { namespace: s.slice(0, i).trim() || ns, name: s.slice(i + 1).trim() } : { namespace: ns, name: s };",
+                  "};",
+                  "const NS_RE = /^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$/;",
+                  "const isTransient = code => [429, 500, 502, 503, 504].includes(code);",
+                  "const nextReq = n => (pm.execution && pm.execution.setNextRequest) ? pm.execution.setNextRequest(n) : postman.setNextRequest(n);",
+                  "function record(r) {",
+                  "  let a = [];",
+                  "  try { a = JSON.parse(V('_results') || '[]'); } catch (e) { a = []; }",
+                  "  a.push(Object.assign({ row: ROW }, r));",
+                  "  S('_results', JSON.stringify(a));",
+                  "}",
+                  "",
+                  "(function main() {",
+                  "  const ns = V('_exNs');",
+                  "  const base = String(C('baseUrl')).replace(/\\/+$/, '');",
+                  "  const auth = { Authorization: `APIToken ${C('apiToken')}` };",
+                  "  const filter = new RegExp(C('exportPoolFilter') || '.*');",
+                  "  const push = arr => { const a = JSON.parse(V('_exLines') || '[]'); S('_exLines', JSON.stringify(a.concat(arr))); };",
+                  "  const done = () => {};   // summary is printed by the next request, which always runs",
+                  "",
+                  "  pm.test(`${ns}: list origin pools`, () => pm.response.to.have.status(200));",
+                  "  if (pm.response.code !== 200) { push([`# ${ns}: could not list origin pools (HTTP ${pm.response.code})`]); return done(); }",
+                  "",
+                  "  const names = (pm.response.json().items || []).map(p => p.name).filter(n => filter.test(n)).sort();",
+                  "  const rows = {};",
+                  "  let pending = names.length + 1;",
+                  "  const finish = () => {",
+                  "    if (--pending > 0) return;",
+                  "    push(names.map(n => rows[n]).reduce((a, b) => a.concat(b), []));",
+                  "    if (!names.length) push([`# ${ns}: no origin pools matched`]);",
+                  "    done();",
+                  "  };",
+                  "",
+                  "  // health checks that exist in this namespace (for reference)",
+                  "  pm.sendRequest({ url: `${base}/api/config/namespaces/${encodeURIComponent(ns)}/healthchecks`, method: 'GET', header: auth }, (err, res) => {",
+                  "    const h = JSON.parse(V('_exHcs') || '{}');",
+                  "    h[ns] = (!err && res.code === 200) ? (res.json().items || []).map(i => i.name).sort() : [`(could not list: ${err ? err.message : 'HTTP ' + res.code})`];",
+                  "    S('_exHcs', JSON.stringify(h));",
+                  "    finish();",
+                  "  });",
+                  "",
+                  "  names.forEach(n => {",
+                  "    pm.sendRequest({",
+                  "      url: `${base}/api/config/namespaces/${encodeURIComponent(ns)}/origin_pools/${encodeURIComponent(n)}?response_format=GET_RSPN_FORMAT_FOR_REPLACE`,",
+                  "      method: 'GET', header: auth",
+                  "    }, (err, res) => {",
+                  "      if (err || res.code !== 200) {",
+                  "        rows[n] = [`# ${ns}/${n}: could not read (${err ? err.message : 'HTTP ' + res.code})`];",
+                  "      } else {",
+                  "        const o = res.json();",
+                  "        const spec = (o.replace_form && o.replace_form.spec) || o.spec || {};",
+                  "        const hcs = (spec.healthcheck || []).map(h => ({ namespace: h.namespace || ns, name: h.name }));",
+                  "        rows[n] = hcs.length ? hcs.map(h => `${n},${ns},${csvRef(h, ns)},,`) : [`# ${ns}/${n}: no health check attached`];",
+                  "      }",
+                  "      finish();",
+                  "    });",
+                  "  });",
+                  "})();"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "url": "{{baseUrl}}/api/config/namespaces/{{_exNs}}/origin_pools"
+          }
+        },
+        {
+          "name": "Export summary (no HTTP call)",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const V = k => pm.collectionVariables.get(k);            // per-run state (internal, prefixed \"_\")",
+                  "const S = (k, v) => pm.collectionVariables.set(k, v);",
+                  "const C = k => pm.variables.get(k);                       // config: environment overrides collection",
+                  "const ROW = pm.info.iteration + 1;",
+                  "const refKey = h => `${h.namespace}/${h.name}`;",
+                  "const fmt = list => (list && list.length) ? list.map(refKey).join('; ') : '(none)';",
+                  "// CSV-friendly ref: bare name when it lives in the pool's namespace, otherwise ns/name",
+                  "const csvRef = (h, ns) => h ? (h.namespace === ns ? h.name : refKey(h)) : '';",
+                  "const parseRef = (s, ns) => {",
+                  "  s = String(s || '').trim();",
+                  "  if (!s) return null;",
+                  "  const i = s.indexOf('/');",
+                  "  return i > -1 ? { namespace: s.slice(0, i).trim() || ns, name: s.slice(i + 1).trim() } : { namespace: ns, name: s };",
+                  "};",
+                  "const NS_RE = /^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$/;",
+                  "const isTransient = code => [429, 500, 502, 503, 504].includes(code);",
+                  "const nextReq = n => (pm.execution && pm.execution.setNextRequest) ? pm.execution.setNextRequest(n) : postman.setNextRequest(n);",
+                  "function record(r) {",
+                  "  let a = [];",
+                  "  try { a = JSON.parse(V('_results') || '[]'); } catch (e) { a = []; }",
+                  "  a.push(Object.assign({ row: ROW }, r));",
+                  "  S('_results', JSON.stringify(a));",
+                  "}",
+                  "",
+                  "(function main() {",
+                  "  if (pm.info.iteration === pm.info.iterationCount - 1) {",
+                  "    let lines = [], hcs = {};",
+                  "    try { lines = JSON.parse(V('_exLines') || '[]'); hcs = JSON.parse(V('_exHcs') || '{}'); } catch (e) {}",
+                  "    const csv = ['pool_name,namespace,current_health_check,health_check,dry_run']",
+                  "      .concat(lines.filter(l => !l.startsWith('#'))).join('\\n');",
+                  "    lines.filter(l => l.startsWith('#')).forEach(l => console.warn(l));",
+                  "    pm.collectionVariables.set('exportedCsv', csv);",
+                  "    console.log('Health checks available per namespace (use one of these in the health_check column):\\n' +",
+                  "      (Object.keys(hcs).map(n => `  ${n}: ${hcs[n].join(', ') || '(none)'}`).join('\\n') || '  (no namespaces exported)'));",
+                  "    console.log('Export CSV (saved in \"exportedCsv\"). Save as .csv, fill health_check, run the update folder:\\n' + csv);",
+                  "  }",
+                  "  pm.execution.skipRequest();",
+                  "})();"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "url": "{{baseUrl}}"
+          }
+        }
+      ]
+    },
+    {
+      "name": "Utilities",
+      "item": [
+        {
+          "name": "List shared health checks",
+          "request": {
+            "method": "GET",
+            "url": "{{baseUrl}}/api/config/namespaces/shared/healthchecks"
+          }
+        },
+        {
+          "name": "Test token (list namespaces)",
+          "request": {
+            "method": "GET",
+            "url": "{{baseUrl}}/api/web/namespaces"
+          }
+        }
+      ]
+    }
+  ]
+}
